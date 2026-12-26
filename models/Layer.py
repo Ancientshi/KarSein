@@ -1,23 +1,21 @@
 import torch
 import torch.nn.functional as F
 import math
-import sys
-import random
 import numpy as np
-import matplotlib.pyplot as plt
 import os
-import numpy as np
-from sklearn.metrics import mean_squared_error
-import matplotlib.pyplot as plt
 from numpy.polynomial import Polynomial
 
 
-seed= 42
-torch.manual_seed(seed)
-torch.cuda.manual_seed_all(seed)
-np.random.seed(seed)
-random.seed(seed)
-torch.backends.cudnn.deterministic = True
+def _matrix_regularization(weight, regularize_activation, regularize_entropy):
+    """L1 norm and entropy of normalized magnitudes, with 0 log(0) = 0."""
+    magnitude = weight.abs()
+    norm = magnitude.sum()
+    tiny = torch.finfo(weight.dtype).tiny
+    # Avoid dividing by a tiny number in the backward pass at the zero matrix.
+    probabilities = magnitude / torch.where(norm > 0, norm, torch.ones_like(norm))
+    entropy = -(probabilities * probabilities.clamp_min(tiny).log()).sum()
+    return regularize_activation * norm + regularize_entropy * entropy
+
 
 class KANLinear2D(torch.nn.Module):
     def __init__(
@@ -185,9 +183,8 @@ class KANLinear2D(torch.nn.Module):
         base_activated_x = self.base_activation(x)  # (batch, emb_dim, in_features)
         base_output = torch.matmul(base_activated_x, self.base_weight.t())
         
-        vmap_b_splines=torch.vmap(self.b_splines, in_dims=1, out_dims=1)
-        # (batch, emb_dim, in_features, grid_size + spline_order) 64 6 13 
-        basis_activated_x = vmap_b_splines(x)  
+        # Shared splines act independently on each embedding coordinate.
+        basis_activated_x = self.b_splines(x.reshape(-1, d)).reshape(batch_size, emb_dim, d, -1)
         
         b_spline_activated_x = torch.einsum('jk, bijk -> bij', self.B_spline_weight, basis_activated_x)
         spline_output = torch.matmul(b_spline_activated_x, self.scaled_spline_weight.t())
@@ -197,38 +194,11 @@ class KANLinear2D(torch.nn.Module):
         
 
     def regularization_loss(self, regularize_activation=1.0, regularize_entropy=1.0):
-        """
-        Compute the regularization loss.
-
-        This is a dumb simulation of the original L1 regularization as stated in the
-        paper, since the original one requires computing absolutes and entropy from the
-        expanded (batch, in_features, out_features) intermediate tensor, which is hidden
-        behind the F.linear function if we want an memory efficient implementation.
-
-        The L1 regularization is now computed as mean absolute value of the spline
-        weights. The authors implementation also includes this term in addition to the
-        sample-based regularization.
-        """
-        regularization_loss_activation = self.spline_weight.abs().sum()
-        p = self.spline_weight.abs() / regularization_loss_activation
-        regularization_loss_entropy = -torch.sum(p * (p+ 1e-4).log())
-
-        spline_weight_reg=regularize_activation * regularization_loss_activation+ regularize_entropy * regularization_loss_entropy
-            
-        reg_result=0.1*spline_weight_reg
-        
-        # regularization_loss_activation = self.base_weight.abs().sum()
-        # p = self.base_weight.abs() / regularization_loss_activation
-        # regularization_loss_entropy = -torch.sum(p * (p+ 1e-4).log())
-        # base_weight_reg=regularize_activation * regularization_loss_activation+ regularize_entropy * regularization_loss_entropy
-        
-        # reg_result+=0.001*base_weight_reg
-        
-        return (
-            reg_result
+        return sum(
+            _matrix_regularization(w, regularize_activation, regularize_entropy)
+            for w in (self.base_weight, self.scaled_spline_weight)
         )
-        
-        
+
     def get_posact(self, x):
         assert x.size(-1) == self.in_features
         batch_size, emb_dim, d = x.shape
@@ -240,9 +210,8 @@ class KANLinear2D(torch.nn.Module):
         base_output = base_activation_output_expanded * base_weight_expanded.permute(0, 2, 1)  # (batch, emb_dim, in_features, out_features)
 
         
-        vmap_b_splines=torch.vmap(self.b_splines, in_dims=1, out_dims=1)
-        # (batch, emb_dim, in_features, grid_size + spline_order) 64 6 13 
-        basis_activated_x = vmap_b_splines(x)  
+        # Shared splines act independently on each embedding coordinate.
+        basis_activated_x = self.b_splines(x.reshape(-1, d)).reshape(batch_size, emb_dim, d, -1)
         
         b_spline_activated_x = torch.einsum('jk, bijk -> bij', self.B_spline_weight, basis_activated_x)
         b_spline_activated_x_expanded = b_spline_activated_x.unsqueeze(-1)  # (batch, emb_dim, in_features, 1)
@@ -474,38 +443,11 @@ class KANLinear(torch.nn.Module):
         self.spline_weight.data.copy_(self.curve2coeff(x, unreduced_spline_output))
 
     def regularization_loss(self, regularize_activation=1.0, regularize_entropy=1.0):
-        """
-        Compute the regularization loss.
-
-        This is a dumb simulation of the original L1 regularization as stated in the
-        paper, since the original one requires computing absolutes and entropy from the
-        expanded (batch, in_features, out_features) intermediate tensor, which is hidden
-        behind the F.linear function if we want an memory efficient implementation.
-
-        The L1 regularization is now computed as mean absolute value of the spline
-        weights. The authors implementation also includes this term in addition to the
-        sample-based regularization.
-        """
-        regularization_loss_activation = self.spline_weight.abs().sum()
-        p = self.spline_weight.abs() / regularization_loss_activation
-        regularization_loss_entropy = -torch.sum(p * (p+ 1e-4).log())
-
-        spline_weight_reg=regularize_activation * regularization_loss_activation+ regularize_entropy * regularization_loss_entropy
-            
-        reg_result=0.1*spline_weight_reg
-        
-        # regularization_loss_activation = self.base_weight.abs().sum()
-        # p = self.base_weight.abs() / regularization_loss_activation
-        # regularization_loss_entropy = -torch.sum(p * (p+ 1e-4).log())
-        # base_weight_reg=regularize_activation * regularization_loss_activation+ regularize_entropy * regularization_loss_entropy
-        
-        # reg_result+=0.001*base_weight_reg
-        
-        return (
-            reg_result
+        return sum(
+            _matrix_regularization(w, regularize_activation, regularize_entropy)
+            for w in (self.base_weight, self.scaled_spline_weight)
         )
-    
-        
+
     def get_posact(self, x):
         assert x.size(-1) == self.in_features
 
@@ -592,6 +534,7 @@ class KarSein_Layer(torch.nn.Module):
                 for layer_index, layer in enumerate(self.layers):
                     if update_grid:
                         layer.update_grid(x)
+                    x = x.clone()
                     x[:,self.block_index[layer_index]] = 0
                     x = layer(x)
                 return x
@@ -599,6 +542,7 @@ class KarSein_Layer(torch.nn.Module):
                 for layer_index, layer in enumerate(self.layers):
                     if update_grid:
                         layer.update_grid(x)
+                    x = x.clone()
                     x[:,:,self.block_index[layer_index]] = 0
                     x = layer(x)
                 return x
@@ -611,6 +555,8 @@ class KarSein_Layer(torch.nn.Module):
 
     
     def draw_activation(self, folder, layer_index, x, activated_x):
+        import matplotlib.pyplot as plt
+        from sklearn.metrics import mean_squared_error
         folder = f'{folder}/activation/layer_{layer_index}'
         if not os.path.exists(folder):
             os.makedirs(folder)
@@ -719,6 +665,7 @@ class KarSein_Layer(torch.nn.Module):
             self.pos_act.append(pos_act)
     
     def plot(self,folder,module_name,x):
+        import matplotlib.pyplot as plt
         self.get_posact(folder,x)
         '''
         Visualize the overall network structure. Each layer's transformation from input features to output features is represented by a matrix.
@@ -800,8 +747,6 @@ class KarSein_Layer(torch.nn.Module):
                     layer.base_weight[:, index] = 1e-10
                     layer.spline_weight[:, index] = 1e-10
                 
-                layer.base_weight[:, index].requires_grad = False
-                layer.spline_weight[:, index].requires_grad = False
                 
                 prune_ratio = len(index) / mean.shape[0]
                 print(f'layer {layer_index} prune ratio: {prune_ratio}')

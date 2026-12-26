@@ -1,8 +1,7 @@
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 from torch.nn.init import xavier_normal_, constant_
-from models.Layer import *
+from models.Layer import KarSein_Layer
 
 class KARSEIN(nn.Module):
     def __init__(self, feature_dict,vocab_size_dict, bit_width, vec_width, grid=3, k=3, noise_scale=0.1, noise_scale_base=0.1, base_fun=torch.nn.SiLU, grid_eps=1.0, grid_range=[-1,1],scale_spline=1.0,use_bit_wise=True,use_vec_wise=True,emb_dim=16,pairwise_multiplication=[0,1]):
@@ -18,7 +17,11 @@ class KARSEIN(nn.Module):
         self.grid_range=grid_range
         self.scale_spline=scale_spline
         self.emb_dim=emb_dim
-        self.pairwise_multiplication=pairwise_multiplication
+        if not (use_bit_wise or use_vec_wise):
+            raise ValueError("Enable at least one KarSein branch.")
+        self.pairwise_multiplication = tuple(pairwise_multiplication)
+        if any(i not in (0, 1) for i in self.pairwise_multiplication):
+            raise ValueError("Catalysis is limited to the first two vector layers (0, 1).")
         self.use_bit_wise=use_bit_wise
         self.use_vec_wise=use_vec_wise
         
@@ -38,11 +41,18 @@ class KARSEIN(nn.Module):
             for name in self.varlen_sparse_feature
         })
         
-        self.emb_num=len(self.sparse_feature)+len(self.varlen_sparse_feature)
+        self.emb_num = len(self.sparse_feature) + len(self.varlen_sparse_feature) + len(self.dense_feature)
+        if not self.emb_num:
+            raise ValueError("At least one input field is required.")
+        if self.dense_feature:
+            # A learned affine embedding for each numeric field, shared by both branches.
+            self.dense_weight = nn.Parameter(torch.empty(len(self.dense_feature), self.emb_dim))
+            nn.init.uniform_(self.dense_weight, -1., 1.)
+            self.dense_bias = nn.Parameter(torch.zeros_like(self.dense_weight))
         self.concatenated_emb_dim=self.emb_dim*self.emb_num
         
         if self.use_bit_wise:
-            width_karsein_bit=self.concatenated_emb_dim+len(self.dense_feature)
+            width_karsein_bit=self.concatenated_emb_dim
             self.karsein_bit_width=[width_karsein_bit]+self.bit_width+[1]
             self.karsein_bit=KarSein_Layer(self.karsein_bit_width,grid_size=grid,spline_order=k,scale_noise=noise_scale,scale_base=noise_scale_base,scale_spline=scale_spline,base_activation=base_fun,grid_eps=grid_eps,grid_range=grid_range)
         
@@ -53,7 +63,7 @@ class KARSEIN(nn.Module):
             output_dim=self.emb_num
             for i in range(len(self.karsein_vec_width)-1):
                 if i in self.pairwise_multiplication:
-                    input_dim=self.karsein_vec_width[0]*output_dim+self.karsein_vec_width[0]
+                    input_dim = output_dim * (1 + self.emb_num)
                 else:
                     input_dim=output_dim
                     
@@ -61,7 +71,7 @@ class KARSEIN(nn.Module):
                 kan=KarSein_Layer([input_dim,output_dim],grid_size=grid,spline_order=k,scale_noise=noise_scale,scale_base=noise_scale_base,scale_spline=scale_spline,base_activation=base_fun,grid_eps=grid_eps,grid_range=grid_range,emb_dim=self.emb_dim)
                 self.karsein_vec_list.append(kan)
             
-            self.vec_pred_layer=nn.Linear(self.karsein_vec_width[-1]*self.emb_dim,1)
+            self.vec_pred_layer=nn.Linear(self.karsein_vec_width[-1]*self.emb_dim, 1, bias=False)
         
         self.apply(self._init_weights)
 
@@ -75,88 +85,48 @@ class KARSEIN(nn.Module):
             
             
     def cross_feature(self, x1, x2):
-        """
-        Calculate the pairwise cross features between input tensors x1 and x2.
-        
-        Args:
-        x1: torch.Tensor - Input (batch, 64, d) tensor
-        x2: torch.Tensor - Input (batch, 64, d) tensor
-         
-        Returns:
-        torch.Tensor - Concatenated tensor of original features and cross features (batch, 64, d + d*d)
-        """
-        batch_size, x1_dim, emb_dim = x1.shape
-        batch_size, x2_dim, emb_dim = x2.shape
+        """All ordered field pairs, including self-products when x1 == x2."""
+        return (x1.unsqueeze(2) * x2.unsqueeze(1)).flatten(1, 2)
 
-        crossed_features = (x1.unsqueeze(2) * x2.unsqueeze(1)).reshape(batch_size, x1_dim * x2_dim, emb_dim)
-
-        return crossed_features
-    
     def forward_(self, x):
         dense, sparse, varsparse = x
-
-        # Efficiently process sparse2emb embeddings
-        sparse2emb_list = [
+        fields = [
             embedding(sparse[:, index].long())
             for index, embedding in enumerate(self.sparse2emb_embeddings.values())
         ]
-        sparse2emb = torch.cat(sparse2emb_list, dim=1)
-        
-        # Reshape the embeddings for further processing
-        concatenated_emb = sparse2emb.view(-1, sum(e.embedding_dim for e in self.sparse2emb_embeddings.values()))
-        matrix_X1 = concatenated_emb.view(-1, len(self.sparse_feature), self.emb_dim)
-        
-        # If there are varlen sparse features, process them
-        if self.varlen_sparse_feature:
-            varsparse2emb_list = [
-                embedding(varsparse[:, index].long())
-                for index, embedding in enumerate(self.varsparse2emb_embeddings.values())
-            ]
-            # Mean pooling across variable-length sparse embeddings
-            varsparse2emb = torch.cat(varsparse2emb_list, dim=1)
-            varsparse2emb_mean = torch.mean(varsparse2emb, dim=1)
-            varsparse2emb_reshaped = varsparse2emb_mean.view(-1, sum(e.embedding_dim for e in self.varsparse2emb_embeddings.values()))
-            
-            # Concatenate the varlen embeddings with the original embeddings
-            concatenated_emb = torch.cat([concatenated_emb, varsparse2emb_reshaped], dim=1)
-            matrix_X1 = torch.cat([matrix_X1, varsparse2emb_mean.view(-1, 1, self.emb_dim)], dim=1)
-        
-        return dense, concatenated_emb, matrix_X1
-    
-    def forward(self,x):
-        dense, concatenated_emb, matrix_X1=self.forward_(x)
-        
-        if self.use_vec_wise==True:
-            matrix_output=matrix_X1.clone()
-            for i in range(len(self.karsein_vec_list)):
-                if i in self.pairwise_multiplication:
-                    crossed_features=self.cross_feature(matrix_X1,matrix_output)
-                    matrix_input=torch.cat([matrix_X1,crossed_features],dim=1)
-                else:
-                    matrix_input=matrix_output
-                    
-                matrix_output=self.karsein_vec_list[i](matrix_input.transpose(1,2)).transpose(1,2)
-        if self.use_bit_wise==True and self.use_vec_wise==False:
-            bit_input=torch.cat([concatenated_emb,dense],dim=1)
-            bit_output=self.karsein_bit(bit_input)
-            logit=torch.sigmoid(bit_output)
-        elif self.use_bit_wise==True and self.use_vec_wise==True:
-            batch_size=matrix_output.shape[0]
-            vec_pred_input=matrix_output.view(batch_size,-1)
-            vec_logit=self.vec_pred_layer(vec_pred_input)
-            bit_input=torch.cat([concatenated_emb,dense],dim=1)
-            bit_output=self.karsein_bit(bit_input)
-            bit_logit=torch.sigmoid(bit_output)
-            logit=torch.sigmoid(vec_logit+bit_logit)
-        elif self.use_bit_wise == False and self.use_vec_wise==True:
-            batch_size=matrix_output.shape[0]
-            pred_input=matrix_output.view(batch_size,-1)
-            logit=self.vec_pred_layer(pred_input)
-            
-            logit=torch.sigmoid(logit)
-        
-        return logit
-            
+        for index, embedding in enumerate(self.varsparse2emb_embeddings.values()):
+            # Pool the sequence axis independently for each field.
+            fields.append(embedding(varsparse[:, index].long()).mean(dim=1))
+        parts = [torch.stack(fields, dim=1)] if fields else []
+        if self.dense_feature:
+            parts.append(dense.unsqueeze(-1) * self.dense_weight + self.dense_bias)
+        shared = parts[0] if len(parts) == 1 else torch.cat(parts, dim=1)
+        return dense, shared.flatten(1), shared
+
+    def _vector_output(self, shared, inspect=None):
+        previous = shared
+        for i, layer in enumerate(self.karsein_vec_list):
+            features = previous
+            if i in self.pairwise_multiplication:
+                products = self.cross_feature(previous, shared)
+                features = torch.cat((previous, products), dim=1)
+            layer_input = features.transpose(1, 2)
+            if inspect is not None:
+                inspect(i, layer, layer_input)
+            previous = layer(layer_input).transpose(1, 2)
+        return previous.flatten(1)
+
+    def forward_logits(self, x):
+        """Return unnormalized scores of shape [batch, 1] for BCEWithLogitsLoss."""
+        _, flat, shared = self.forward_(x)
+        logits = self.karsein_bit(flat) if self.use_bit_wise else 0
+        if self.use_vec_wise:
+            logits = logits + self.vec_pred_layer(self._vector_output(shared))
+        return logits
+
+    def forward(self, x):
+        return torch.sigmoid(self.forward_logits(x))
+
     def regularization_loss(self, regularize_activation=1.0, regularize_entropy=1.0):
         layer_list=[]
         if self.use_bit_wise:
@@ -168,47 +138,21 @@ class KARSEIN(nn.Module):
             layer.regularization_loss(regularize_activation, regularize_entropy)
             for layer in layer_list
         )
-        
-    def plot(self,folder='./img',x=None):
-        dense, concatenated_emb, matrix_X1=self.forward_(x)
-        
+
+    @torch.no_grad()
+    def plot(self, folder='./img', x=None):
+        _, flat, shared = self.forward_(x)
         if self.use_bit_wise:
-            
-            bit_input=torch.cat([concatenated_emb,dense],dim=1)
-            self.karsein_bit.plot(f'{folder}_bit','karsein_bit_network',bit_input)
-        
+            self.karsein_bit.plot(f'{folder}_bit', 'karsein_bit_network', flat)
         if self.use_vec_wise:
-            matrix_output=matrix_X1.clone()
-            for i in range(len(self.karsein_vec_list)):
-                if i==0:
-                    crossed_features=self.cross_feature(matrix_X1,matrix_output)
-                    matrix_input=torch.cat([matrix_X1,crossed_features],dim=1)
-                    matrix_output=self.karsein_vec_list[i](matrix_input.transpose(1,2)).transpose(1,2)
-                    self.karsein_vec_list[i].plot(f'{folder}_vec_{i}',f'karsein_vec_network_{i}',matrix_input.transpose(1,2))
-                else:
-                    matrix_input=matrix_output
-                    matrix_output=self.karsein_vec_list[i](matrix_input.transpose(1,2)).transpose(1,2)
-                    self.karsein_vec_list[i].plot(f'{folder}_vec_{i}',f'karsein_vec_network_{i}',matrix_input.transpose(1,2))
-        
-        
-    def prune(self,x,threshold):
-        dense, concatenated_emb, matrix_X1=self.forward_(x) 
-        
-        if self.use_bit_wise: 
-            print('Pruning karsein_bit_network...')
-            bit_input=torch.cat([concatenated_emb,dense],dim=1)
-            self.karsein_bit.prune(bit_input,threshold)
-            
+            def draw(i, layer, inputs):
+                layer.plot(f'{folder}_vec_{i}', f'karsein_vec_network_{i}', inputs)
+            self._vector_output(shared, draw)
+
+    @torch.no_grad()
+    def prune(self, x, threshold):
+        _, flat, shared = self.forward_(x)
+        if self.use_bit_wise:
+            self.karsein_bit.prune(flat, threshold)
         if self.use_vec_wise:
-            matrix_output=matrix_X1.clone()
-            for i in range(len(self.karsein_vec_list)):
-                print(f'Pruning {i}-th layer karsein_vec_network...')
-                if i==0:
-                    crossed_features=self.cross_feature(matrix_X1,matrix_output)
-                    matrix_input=torch.cat([matrix_X1,crossed_features],dim=1)
-                else:
-                    matrix_input=matrix_output
-                matrix_output=self.karsein_vec_list[i](matrix_input.transpose(1,2)).transpose(1,2)
-                self.karsein_vec_list[i].prune(matrix_input.transpose(1,2),threshold)
-            
-       
+            self._vector_output(shared, lambda i, layer, inputs: layer.prune(inputs, threshold))

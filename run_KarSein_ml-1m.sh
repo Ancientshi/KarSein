@@ -1,3 +1,4 @@
+#!/usr/bin/env bash
 
 SEED=42
 NETNAME=KARSEIN
@@ -7,20 +8,22 @@ TASK_LIST=('CTR')
 EPOCHS=6
 BATCH_SIZE=512
 BitWIDTH='32 32'
-VecWIDTH='12 6'
-GRID=10
+VecWIDTH='6 6'
+GRID=5
 K=2
 LR=0.003
-Pairwise_Multiplication='0 1 2'
+Pairwise_Multiplication='0 1'
 EMB_DIM=16
-REG=0.01
+REG_L1=1e-3
+REG_ENTROPY=1e-5
 
 for TASK in ${TASK_LIST[@]}
 do
     python main.py \
         --seed $SEED \
         --lr $LR \
-        --reg $REG \
+        --reg_l1 $REG_L1 \
+        --reg_entropy $REG_ENTROPY \
         --emb_dim $EMB_DIM \
         --epochs $EPOCHS \
         --netname $NETNAME \
